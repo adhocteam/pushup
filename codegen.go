@@ -769,99 +769,66 @@ func genCodePage(g *pageCodeGen) ([]byte, error) {
 		g.used("html/template")
 		g.bodyPrintf("// sections\n")
 		g.bodyPrintf("sections := make(map[string]chan template.HTML)\n")
-		g.bodyPrintf("sections[\"contents\"] = make(chan template.HTML)\n")
+		g.bodyPrintf("sections[\"contents\"] = make(chan template.HTML, 1)\n")
 		for name := range g.page.sections {
-			g.bodyPrintf("sections[%s] = make(chan template.HTML)\n", strconv.Quote(name))
+			g.bodyPrintf("sections[%s] = make(chan template.HTML, 1)\n", strconv.Quote(name))
 		}
 
 		// TODO(paulsmith): this is where a flag that could conditionally toggle the rendering
 		// of the layout could go - maybe a special header in request object?
-		g.used("log", "sync", "context", "time")
-		g.bodyPrintf(
-			`
-			var wg sync.WaitGroup
-			layout := getLayout("%s")
-			ctx, cancel := context.WithTimeout(req.Context(), time.Second * 5)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer cancel()
-				if err := layout.Respond(w, req.WithContext(ctx), sections); err != nil {
-					log.Printf("error responding with layout: %%v", err)
-					panic(err)
-				}
-			}()
-		`, g.page.layout)
+		g.bodyPrintf("layout := getLayout(%s)\n", strconv.Quote(g.page.layout))
 
 		// Make a new scope for the user's code block and HTML. This will help (but not fully prevent)
 		// name collisions with the surrounding code.
 		g.bodyPrintf("\n// Begin user Go code and HTML\n")
 		g.bodyPrintf("{\n")
 
-		g.bodyPrintf("var panicked any\n")
-		// render the main body contents
-		// TODO(paulsmith) could do these as a incremental stream
-		// so the receiving end is just pulling individual chunks off
-		g.bodyPrintf("wg.Add(1)\n")
-		g.bodyPrintf("go func() {\n")
-		g.bodyPrintf("  defer wg.Done()\n")
-		g.bodyPrintf("  defer func() {\n")
-		g.bodyPrintf("    if r := recover(); r != nil {\n")
-		g.bodyPrintf("      if panicked == nil {\n")
-		g.bodyPrintf("	      cancel()\n")
-		g.bodyPrintf("	      panicked = r\n")
-		g.bodyPrintf("	    }\n")
-		g.bodyPrintf("    }\n")
-		g.bodyPrintf("  }()\n")
-		g.used("bytes", "html/template")
+		g.used("bytes", "fmt", "sync")
+		g.bodyPrintf(`
+			var wg sync.WaitGroup
+			var firstPanic sync.Once
+			var panicked any
+			__pushup_renderSection := func(name string, render func(*bytes.Buffer)) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer func() {
+						if r := recover(); r != nil {
+							firstPanic.Do(func() { panicked = r })
+						}
+					}()
+					var buf bytes.Buffer
+					render(&buf)
+					sections[name] <- template.HTML(buf.String())
+				}()
+			}
+		`)
+
 		save := g.ioWriterVar
 		g.ioWriterVar = "__pushup_b"
-		g.bodyPrintf("  %s := new(bytes.Buffer)\n", g.ioWriterVar)
+		g.bodyPrintf("__pushup_renderSection(\"contents\", func(%s *bytes.Buffer) {\n", g.ioWriterVar)
 		g.generate()
-		g.bodyPrintf("  sections[\"contents\"] <- template.HTML(%s.String())\n", g.ioWriterVar)
-		g.bodyPrintf("}()\n\n")
-		g.ioWriterVar = save
+		g.bodyPrintf("})\n")
 
 		for name, block := range g.page.sections {
-			save := g.ioWriterVar
-			g.ioWriterVar = "__pushup_b"
-			g.bodyPrintf("wg.Add(1)\n")
-			g.bodyPrintf("go func() {\n")
-			g.bodyPrintf("  defer wg.Done()\n")
-			g.bodyPrintf("  defer func() {\n")
-			g.bodyPrintf("    if r := recover(); r != nil {\n")
-			g.bodyPrintf("      if panicked != nil {\n")
-			g.bodyPrintf("	      cancel()\n")
-			g.bodyPrintf("	      panicked = r\n")
-			g.bodyPrintf("	    }\n")
-			g.bodyPrintf("    }\n")
-			g.bodyPrintf("  }()\n")
-			g.bodyPrintf("  %s := new(bytes.Buffer)\n", g.ioWriterVar)
+			g.bodyPrintf("__pushup_renderSection(%s, func(%s *bytes.Buffer) {\n", strconv.Quote(name), g.ioWriterVar)
 			g.genNode(block)
-			g.bodyPrintf("  sections[%s] <- template.HTML(%s.String())\n", strconv.Quote(name), g.ioWriterVar)
-			g.bodyPrintf("}()\n")
-			g.ioWriterVar = save
+			g.bodyPrintf("})\n")
 		}
+		g.ioWriterVar = save
 
-		// Wait for layout to finish rendering
-		g.bodyPrintf("wg.Wait()\n")
-
-		// Check if any of the goroutines panicked
-		g.bodyPrintf("if panicked != nil {\n")
-		g.bodyPrintf("  close(sections[\"contents\"])\n")
-		for name := range g.page.sections {
-			g.bodyPrintf("  close(sections[%s])\n", strconv.Quote(name))
-		}
-		g.used("fmt")
-		g.bodyPrintf("  return fmt.Errorf(\"goroutine panicked: %%v\", panicked)\n")
-		g.bodyPrintf("}\n")
+		g.bodyPrintf(`
+			wg.Wait()
+			if panicked != nil {
+				return fmt.Errorf("goroutine panicked: %%v", panicked)
+			}
+		`)
 
 		// Close the scope we started for the user code and HTML.
 		g.bodyPrintf("// End user Go code and HTML\n")
 		g.bodyPrintf("}\n")
 
-		// return from Respond()
-		g.bodyPrintf("return nil\n")
+		g.bodyPrintf("return layout.Respond(w, req, sections)\n")
 		g.bodyPrintf("}\n")
 	}
 

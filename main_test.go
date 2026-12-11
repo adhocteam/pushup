@@ -56,6 +56,10 @@ func TestPushup(t *testing.T) {
 		t.Fatalf("building Pushup exe: %v", err)
 	}
 
+	t.Run("markup panics with a layout", func(t *testing.T) {
+		testMarkupPanicsWithLayout(t, pushup)
+	})
+
 	testdataDir := "./testdata"
 	entries, err := os.ReadDir(testdataDir)
 	if err != nil {
@@ -302,6 +306,78 @@ func TestPushup(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func testMarkupPanicsWithLayout(t *testing.T, pushup string) {
+	projectDir := t.TempDir()
+	if out, err := exec.Command(pushup, "new", projectDir).CombinedOutput(); err != nil {
+		t.Fatalf("creating project: %v\n%s", err, out)
+	}
+	pages := map[string]string{
+		"index.up": `^handler {
+			type Thing struct { Name string }
+			var thing *Thing
+		}
+		<div>^thing.Name</div>
+		`,
+		"section.up": `^section title {
+			^{ panic("rendering title") }
+		}
+		<p>Page contents</p>
+		`,
+	}
+	for name, contents := range pages {
+		if err := os.WriteFile(filepath.Join(projectDir, "app", "pages", name), []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	build := exec.Command(pushup, "build")
+	build.Dir = projectDir
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building project: %v\n%s", err, out)
+	}
+
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	file, err := ln.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app := exec.CommandContext(ctx, filepath.Join(projectDir, "build", "bin", "myproject"))
+	app.ExtraFiles = []*os.File{file}
+	app.Env = append(os.Environ(), "PUSHUP_LISTENER_FD=3")
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		_ = app.Wait()
+	}()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	for _, path := range []string{"/", "/section"} {
+		t.Run(path, func(t *testing.T) {
+			resp, err := client.Get("http://" + ln.Addr().String() + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusInternalServerError || string(body) != "Internal Server Error\n" {
+				t.Errorf("got HTTP %d with body %q, want HTTP 500 without layout output", resp.StatusCode, body)
+			}
+		})
 	}
 }
 
