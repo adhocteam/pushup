@@ -140,7 +140,14 @@ To make a new Pushup app, first install the main Pushup executable.
 
 #### Prerequisites
 
--   go 1.18 or later
+-   Go 1.18 or later to build or run a generated Pushup app with a prebuilt
+    Pushup executable. The generated runtime uses generics. Your app or its
+    dependencies may require a newer version.
+-   Go 1.23 or later to build the Pushup executable from this checkout, as
+    specified in [go.mod](go.mod).
+
+Run `go version` to check the toolchain on your path. Both `pushup build`
+and `pushup run` use Go to compile your app.
 
 Make sure the directory where the go tool installs executables is in your
 `$PATH`. It is `$(go env GOPATH)/bin`. You can check if this is the case with:
@@ -192,7 +199,7 @@ make
 
 #### Install via `go install`
 
-Make sure you have Go installed (at least version 1.18), and type:
+Use a Go toolchain that satisfies the release’s `go.mod` requirement:
 
 ```shell
 go install github.com/adhocteam/pushup@latest
